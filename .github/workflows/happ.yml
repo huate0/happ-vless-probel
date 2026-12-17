@@ -1,0 +1,65 @@
+name: Refresh Happ
+on:
+  push:
+    paths: ['.github/workflows/happ.yml']
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: happ
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Merge public VLESS subscriptions
+        shell: python
+        run: |
+          import base64, json, subprocess
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from urllib.parse import urlsplit, parse_qsl
+
+          def fetch(url):
+              return subprocess.check_output([
+                  'curl','-q','-fsSL','--globoff','--proto','=https',
+                  '--max-time','20','--max-filesize','20000000','--',url
+              ], stderr=subprocess.DEVNULL)
+
+          def parse(data):
+              if b'vless://' not in data:
+                  data = base64.urlsafe_b64decode(data+b'===')
+              for line in data.decode('utf-8-sig','replace').splitlines():
+                  line = line.strip()
+                  if not line.startswith('vless://'): continue
+                  try:
+                      u = urlsplit(line)
+                      if u.hostname and u.port and u.username:
+                          yield (u.netloc,u.path,tuple(sorted(parse_qsl(u.query,keep_blank_values=True)))),line
+                  except ValueError:
+                      continue
+
+          def read(source):
+              for url in source['urls']:
+                  try:
+                      links = dict(parse(fetch(url)))
+                      if links: return links
+                  except Exception:
+                      continue
+              return {}
+
+          feeds = json.loads(fetch('https://raw.githubusercontent.com/NullCoreDeveloper/v2whitelist/master/subscriptions.json'))['subscriptions']
+          with ThreadPoolExecutor(8) as pool:
+              results = list(pool.map(read,feeds))
+          links = dict(pair for group in results for pair in group.items())
+          print(sum(map(bool,results)), 'of',len(feeds),'sources produced',len(links),'unique links')
+          if not links: raise SystemExit('No VLESS links, keeping previous version')
+          Path('happ.txt').write_text('\n'.join(links.values())+'\n')
+      - name: Publish changes
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add happ.txt
+          git diff --cached --quiet || (git commit -m 'Refresh public VLESS list' && git push)
